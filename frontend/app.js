@@ -1,5 +1,5 @@
 // Easy-to-edit Spring Boot backend base URL
-export const API_BASE_URL = "http://localhost:8081";
+export const API_BASE_URL = "http://localhost:8080";
 const EXPENSES_ENDPOINT = `${API_BASE_URL}/api/expenses`;
 
 const ACCOUNTS_KEY = "expense_tracker_accounts";
