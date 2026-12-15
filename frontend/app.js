@@ -184,7 +184,7 @@ function getFilteredExpenses() {
     switch (sort) {
       case "date-asc":
       case "month-asc":
-        return String(a.date).localeCompare(String(b.date));
+        return compareExpensesByDateAndId(a, b, 1);
       case "amount-desc":
         return Number(b.amount) - Number(a.amount);
       case "amount-asc":
@@ -192,11 +192,19 @@ function getFilteredExpenses() {
       case "date-desc":
       case "month-desc":
       default:
-        return String(b.date).localeCompare(String(a.date));
+        return compareExpensesByDateAndId(a, b, -1);
     }
   });
 
   return filtered;
+}
+
+function compareExpensesByDateAndId(a, b, direction) {
+  const dateComparison = String(a.date).localeCompare(String(b.date));
+  if (dateComparison !== 0) {
+    return dateComparison * direction;
+  }
+  return (Number(a.id) - Number(b.id)) * direction;
 }
 
 function renderMonthlyBreakdown(visible) {
