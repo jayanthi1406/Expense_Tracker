@@ -81,7 +81,9 @@ function showError(title, message, validationErrors = null) {
 
   if (validationErrors && typeof validationErrors === "object") {
     for (const [field, msg] of Object.entries(validationErrors)) {
-      const fieldErrorEl = document.querySelector(`[data-error-for="${field}"]`);
+      const fieldErrorEl = Array.from(
+        document.querySelectorAll("[data-error-for]")
+      ).find((el) => el.dataset.errorFor === field);
       if (fieldErrorEl) {
         fieldErrorEl.textContent = msg;
       }
@@ -224,7 +226,12 @@ function renderMonthlyBreakdown(visible) {
   for (const [cat, info] of sorted) {
     const chip = document.createElement("div");
     chip.className = "monthly-cat-chip";
-    chip.innerHTML = `<span>${cat} (${info.count})</span><strong>${formatCurrency(info.total)}</strong>`;
+    const categoryLabel = document.createElement("span");
+    categoryLabel.textContent = `${cat} (${info.count})`;
+    const categoryTotal = document.createElement("strong");
+    categoryTotal.textContent = formatCurrency(info.total);
+    chip.appendChild(categoryLabel);
+    chip.appendChild(categoryTotal);
     els.monthlyCategoryList.appendChild(chip);
   }
 
