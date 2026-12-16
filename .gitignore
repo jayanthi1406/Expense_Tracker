@@ -17,3 +17,6 @@
 # Operating system files
 .DS_Store
 Thumbs.db
+
+# Jenkins process ID files
+*.pid
