@@ -27,7 +27,7 @@ pipeline {
                 bat 'git --version'
 
                 powershell '''
-                   $chrome = Join-Path $env:ProgramFiles 'Google\Chrome\Application\chrome.exe'
+                   $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
 
                     if (!(Test-Path -LiteralPath $chrome)) {
                         throw "Google Chrome was not found at: $chrome"
@@ -69,7 +69,7 @@ pipeline {
                     }
 
                     # Locate the executable backend JAR.
-                    $backendJar = Join-Path $env:WORKSPACE 'backend\target\expense-tracker-0.0.1-SNAPSHOT.jar'
+                    $backendJar = Join-Path $env:WORKSPACE 'backend/target/expense-tracker-0.0.1-SNAPSHOT.jar'
 
                     if (!(Test-Path -LiteralPath $backendJar)) {
                         throw "Backend JAR not found: $backendJar"
@@ -224,7 +224,7 @@ pipeline {
                             $rawPid = Get-Content -LiteralPath $pidFile |
                                 Select-Object -First 1
 
-                            if ($rawPid -match '^\d+$') {
+                            if ($rawPid -match '^[0-9]+$') {
                                 $processId = [int]$rawPid
 
                                 Stop-Process `
