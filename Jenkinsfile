@@ -2,6 +2,10 @@
 pipeline {
     agent any
 
+    environment {
+    PYTHON_EXE = 'C:/Users/pjaya/AppData/Local/Python/pythoncore-3.11-64/python.exe'
+}
+
     options {
         timestamps()
         disableConcurrentBuilds()
@@ -23,7 +27,7 @@ pipeline {
 
                 bat 'java -version'
                 bat 'mvn -version'
-                bat 'py -3 --version'
+                bat '"%PYTHON_EXE%" --version'
                 bat 'git --version'
 
                 powershell '''
@@ -95,12 +99,17 @@ pipeline {
                     Write-Host "Backend process started. PID: $($backend.Id)"
 
                     # Locate Python 3.
-                    $pythonExe = (& py -3 -c "import sys; print(sys.executable)" | Select-Object -First 1).Trim()
+                    $pythonExe = $env:PYTHON_EXE
 
-                    if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $pythonExe)) {
-                        throw "Python 3 executable could not be located."
-                    }
+if ([string]::IsNullOrWhiteSpace($pythonExe) -or !(Test-Path -LiteralPath $pythonExe)) {
+    throw "Python executable not found: $pythonExe"
+}
 
+& $pythonExe --version
+
+if ($LASTEXITCODE -ne 0) {
+    throw "Python execution failed."
+}
                     # Start the frontend HTTP server.
                     $frontendDir = Join-Path $env:WORKSPACE 'frontend'
                     $frontendOut = Join-Path $env:WORKSPACE 'frontend-jenkins.out.log'
