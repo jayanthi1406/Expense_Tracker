@@ -3,8 +3,8 @@ pipeline {
     agent any
 
     environment {
-    PYTHON_EXE = 'C:/Users/pjaya/AppData/Local/Python/pythoncore-3.11-64/python.exe'
-}
+        PYTHON_EXE = 'C:/Users/pjaya/AppData/Local/Python/pythoncore-3.11-64/python.exe'
+    }
 
     options {
         timestamps()
@@ -31,17 +31,19 @@ pipeline {
                 bat 'git --version'
 
                 powershell '''
-                   $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+                    $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
 
-                    if (!(Test-Path -LiteralPath $chrome)) {
+                    if (!(Test-Path -LiteralPath $chrome -PathType Leaf)) {
                         throw "Google Chrome was not found at: $chrome"
                     }
 
-                    & $chrome --version
+                    $chromeVersion = (Get-Item -LiteralPath $chrome).VersionInfo.ProductVersion
 
-                    if ($LASTEXITCODE -ne 0) {
-                        throw "Unable to verify Google Chrome."
+                    if ([string]::IsNullOrWhiteSpace($chromeVersion)) {
+                        throw "Unable to read Google Chrome version."
                     }
+
+                    Write-Host "Google Chrome version: $chromeVersion"
                 '''
 
                 echo 'Environment verification completed.'
@@ -75,7 +77,7 @@ pipeline {
                     # Locate the executable backend JAR.
                     $backendJar = Join-Path $env:WORKSPACE 'backend/target/expense-tracker-0.0.1-SNAPSHOT.jar'
 
-                    if (!(Test-Path -LiteralPath $backendJar)) {
+                    if (!(Test-Path -LiteralPath $backendJar -PathType Leaf)) {
                         throw "Backend JAR not found: $backendJar"
                     }
 
@@ -98,18 +100,20 @@ pipeline {
 
                     Write-Host "Backend process started. PID: $($backend.Id)"
 
-                    # Locate Python 3.
+                    # Locate and verify Python 3.
                     $pythonExe = $env:PYTHON_EXE
 
-if ([string]::IsNullOrWhiteSpace($pythonExe) -or !(Test-Path -LiteralPath $pythonExe)) {
-    throw "Python executable not found: $pythonExe"
-}
+                    if ([string]::IsNullOrWhiteSpace($pythonExe) -or
+                        !(Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
+                        throw "Python executable not found: $pythonExe"
+                    }
 
-& $pythonExe --version
+                    & $pythonExe --version
 
-if ($LASTEXITCODE -ne 0) {
-    throw "Python execution failed."
-}
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Python execution failed."
+                    }
+
                     # Start the frontend HTTP server.
                     $frontendDir = Join-Path $env:WORKSPACE 'frontend'
                     $frontendOut = Join-Path $env:WORKSPACE 'frontend-jenkins.out.log'
