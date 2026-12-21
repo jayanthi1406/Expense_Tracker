@@ -417,6 +417,15 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                 allowMissing: true,
                 alwaysLinkToLastBuild: true,
                 keepAll: true,
+                reportDir: 'backend/target/site/jacoco',
+                reportFiles: 'index.html',
+                reportName: 'Backend JaCoCo Coverage'
+            ])
+
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
                 reportDir: 'selenium-testing/target/surefire-reports',
                 reportFiles: 'index.html',
                 reportName: 'Selenium TestNG Report'
