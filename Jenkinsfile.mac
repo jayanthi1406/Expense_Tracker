@@ -21,8 +21,6 @@ pipeline {
         booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube analysis. Requires the Jenkins SonarQube installation to be configured.')
         string(name: 'SONARQUBE_SERVER', defaultValue: 'SonarQube', description: 'Exact SonarQube installation name configured in Manage Jenkins > System.')
         booleanParam(name: 'WAIT_FOR_QUALITY_GATE', defaultValue: false, description: 'Wait for the SonarQube Quality Gate after configuring its webhook.')
-        booleanParam(name: 'RUN_DOCKER_TESTS', defaultValue: false, description: 'Build Docker Compose and run Selenium against the containerized application.')
-        string(name: 'DOCKER_APP_PORT', defaultValue: '8081', description: 'Unused host port for the Docker frontend; keep 8081 unless occupied.')
     }
 
     stages {
@@ -214,73 +212,65 @@ PY
             }
         }
 
-        stage('Docker Compose Integration') {
-            when {
-                expression { params.RUN_DOCKER_TESTS }
-            }
+        stage('Build and Push Docker Hub Images') {
             options {
-                timeout(time: 25, unit: 'MINUTES')
+                timeout(time: 30, unit: 'MINUTES')
             }
             steps {
-                script {
-                    withEnv(["APP_PORT=${params.DOCKER_APP_PORT}"]) {
-                        try {
-                            sh '''
-                                set -eu
-                                case "$APP_PORT" in
-                                    ''|*[!0-9]*) echo "DOCKER_APP_PORT must be numeric."; exit 2 ;;
-                                esac
-                                if [ "$APP_PORT" -lt 1024 ] || [ "$APP_PORT" -gt 65535 ]; then
-                                    echo "DOCKER_APP_PORT must be between 1024 and 65535."
-                                    exit 2
-                                fi
-                                if lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
-                                    echo "Docker host port $APP_PORT is already in use."
-                                    lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN || true
-                                    exit 1
-                                fi
-                                docker version
-                                docker compose version
-                                docker compose config
-                                docker compose up -d --build
-                            '''
+                echo 'Building and publishing backend and frontend images to Docker Hub...'
+                withCredentials([
+                    usernamePassword(
+                        credentialsId: 'dockerhub-credentials',
+                        usernameVariable: 'DOCKERHUB_USERNAME',
+                        passwordVariable: 'DOCKERHUB_TOKEN'
+                    )
+                ]) {
+                    sh '''
+                        set +x
+                        set -eu
 
-                            sh '''
-                                set -eu
-                                "$PYTHON_EXE" - <<'PY'
-import time
-import urllib.request
+                        : "${DOCKERHUB_USERNAME:?Docker Hub username credential is empty}"
+                        : "${DOCKERHUB_TOKEN:?Docker Hub token credential is empty}"
+                        : "${BUILD_NUMBER:?Jenkins BUILD_NUMBER is unavailable}"
 
-base = f"http://127.0.0.1:{__import__('os').environ['APP_PORT']}"
-checks = [("Docker frontend", base + "/"), ("Docker proxied API", base + "/api/expenses")]
-for name, url in checks:
-    deadline = time.monotonic() + 180
-    last_error = "No response yet"
-    while time.monotonic() < deadline:
-        try:
-            with urllib.request.urlopen(url, timeout=5) as response:
-                if response.status == 200:
-                    print(f"{name} ready: {url}")
-                    break
-                last_error = f"HTTP {response.status}"
-        except Exception as error:
-            last_error = repr(error)
-        time.sleep(3)
-    else:
-        raise TimeoutError(f"{name} did not become ready: {last_error}")
-PY
-                            '''
+                        IMAGE_TAG="$BUILD_NUMBER"
+                        BACKEND_IMAGE="$DOCKERHUB_USERNAME/expense-tracker-backend"
+                        FRONTEND_IMAGE="$DOCKERHUB_USERNAME/expense-tracker-frontend"
 
-                            dir('selenium-testing') {
-                                withEnv(['CHROMEDRIVER_PATH=']) {
-                                    sh '"$MAVEN_HOME/bin/mvn" -B clean test -Dapp.base.url="http://127.0.0.1:${APP_PORT}"'
-                                }
-                            }
-                        } finally {
-                            echo 'Stopping Docker Compose containers...'
-                            sh(returnStatus: true, script: 'docker compose down --remove-orphans')
-                        }
-                    }
+                        echo "Docker Hub namespace: $DOCKERHUB_USERNAME"
+                        echo "Image tag: $IMAGE_TAG"
+
+                        echo 'Building backend image...'
+                        docker build --pull \
+                            --file backend/Dockerfile \
+                            --tag "$BACKEND_IMAGE:$IMAGE_TAG" \
+                            --tag "$BACKEND_IMAGE:latest" \
+                            backend
+
+                        echo 'Building frontend image...'
+                        docker build --pull \
+                            --file frontend/Dockerfile \
+                            --tag "$FRONTEND_IMAGE:$IMAGE_TAG" \
+                            --tag "$FRONTEND_IMAGE:latest" \
+                            frontend
+
+                        echo 'Logging in to Docker Hub...'
+                        printf '%s' "$DOCKERHUB_TOKEN" | \
+                            docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+                        # Always log out, including when an image push fails.
+                        trap 'docker logout >/dev/null 2>&1 || true' EXIT
+
+                        echo 'Pushing backend image tags...'
+                        docker push "$BACKEND_IMAGE:$IMAGE_TAG"
+                        docker push "$BACKEND_IMAGE:latest"
+
+                        echo 'Pushing frontend image tags...'
+                        docker push "$FRONTEND_IMAGE:$IMAGE_TAG"
+                        docker push "$FRONTEND_IMAGE:latest"
+
+                        echo 'Both Docker Hub repositories have been updated successfully.'
+                    '''
                 }
             }
         }
@@ -288,12 +278,6 @@ PY
 
     post {
         always {
-            script {
-                if (params.RUN_DOCKER_TESTS) {
-                    sh(returnStatus: true, script: 'docker compose down --remove-orphans')
-                }
-            }
-
             echo 'Cleaning up detached application processes and publishing test reports...'
             sh(
                 returnStatus: true,

@@ -2,10 +2,7 @@ name: expense-tracker
 
 services:
   backend:
-    build:
-      context: ./backend
-      dockerfile: Dockerfile
-    image: expense-tracker-backend:local
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/expense-tracker-backend:${IMAGE_TAG:-latest}
     environment:
       SERVER_PORT: "8080"
     expose:
@@ -15,10 +12,7 @@ services:
       - expense-tracker
 
   frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-    image: expense-tracker-frontend:local
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/expense-tracker-frontend:${IMAGE_TAG:-latest}
     depends_on:
       backend:
         condition: service_healthy
