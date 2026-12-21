@@ -78,7 +78,7 @@ pipeline {
 
                 withSonarQubeEnv("${params.SONARQUBE_SERVER}") {
                     dir('backend') {
-                        bat 'mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
+                        bat 'mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
                     }
                 }
             }
