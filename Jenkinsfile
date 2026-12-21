@@ -4,6 +4,7 @@ pipeline {
 
     environment {
         PYTHON_EXE = 'C:/Users/pjaya/AppData/Local/Python/pythoncore-3.11-64/python.exe'
+        CHROMEDRIVER_PATH = 'C:/Tools/chromedriver/chromedriver.exe'
     }
 
     options {
