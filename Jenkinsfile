@@ -13,6 +13,14 @@ pipeline {
         skipDefaultCheckout(true)
     }
 
+    parameters {
+        booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube analysis (requires a configured Jenkins SonarQube server named below).')
+        string(name: 'SONARQUBE_SERVER', defaultValue: 'SonarQube', description: 'Exact SonarQube installation name from Manage Jenkins > System.')
+        booleanParam(name: 'WAIT_FOR_QUALITY_GATE', defaultValue: true, description: 'Wait for the SonarQube Quality Gate webhook result when RUN_SONAR is enabled.')
+        booleanParam(name: 'RUN_DOCKER_TESTS', defaultValue: false, description: 'Build the Docker Compose stack and run browser tests against it (requires Docker Desktop and Jenkins Docker access).')
+        string(name: 'DOCKER_APP_PORT', defaultValue: '8081', description: 'Host port for the Docker frontend. Keep 8081 to avoid ports 5500 and 8080.')
+    }
+
     stages {
 
         stage('Checkout') {
@@ -58,6 +66,34 @@ pipeline {
                 dir('backend') {
                     bat 'mvn -B clean verify'
                 }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            when {
+                expression { params.RUN_SONAR }
+            }
+            steps {
+                echo "Running SonarQube analysis using Jenkins installation: ${params.SONARQUBE_SERVER}"
+
+                withSonarQubeEnv("${params.SONARQUBE_SERVER}") {
+                    dir('backend') {
+                        bat 'mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
+                    }
+                }
+            }
+        }
+
+        stage('SonarQube Quality Gate') {
+            when {
+                expression { params.RUN_SONAR && params.WAIT_FOR_QUALITY_GATE }
+            }
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Waiting for the SonarQube Quality Gate webhook...'
+                waitForQualityGate abortPipeline: true
             }
         }
 
@@ -252,6 +288,184 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                 '''
 
                 echo 'Backend and frontend startup completed successfully.'
+            }
+        }
+
+        stage('Docker Compose Integration') {
+            when {
+                expression { params.RUN_DOCKER_TESTS }
+            }
+            options {
+                timeout(time: 20, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    withEnv(["APP_PORT=${params.DOCKER_APP_PORT}"]) {
+                        try {
+                            echo 'Checking Docker and building the Compose application...'
+                            bat 'docker version'
+                            bat 'docker compose version'
+
+                            powershell '''
+                                if ($env:APP_PORT -notmatch '^\\d{2,5}
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+
+            steps {
+                echo 'Running Selenium browser automation tests...'
+
+                timeout(time: 10, unit: 'MINUTES') {
+                    dir('selenium-testing') {
+                        bat 'mvn -B clean test'
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            if (params.RUN_DOCKER_TESTS) {
+                echo 'Ensuring Docker Compose containers are stopped...'
+                bat(returnStatus: true, script: 'docker compose down --remove-orphans')
+            }
+
+            echo 'Cleaning up application processes and publishing test reports...'
+
+            powershell(
+                returnStatus: true,
+                script: '''
+                    $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
+
+                    # Terminate backend and frontend process trees.
+                    foreach ($name in @('.backend.pid', '.frontend.pid')) {
+
+                        $pidFile = Join-Path $env:WORKSPACE $name
+
+                        if (Test-Path -LiteralPath $pidFile) {
+
+                            $rawPid = Get-Content -LiteralPath $pidFile |
+                                Select-Object -First 1
+
+                            if ($rawPid -match '^[0-9]+$') {
+
+                                $processId = [int]$rawPid
+
+                                # /T terminates child processes as well.
+                                # /F forces termination.
+                                $killOutput = & $taskkill `
+                                    /PID $processId `
+                                    /T `
+                                    /F 2>&1
+
+                                $killExitCode = $LASTEXITCODE
+
+                                if ($killExitCode -eq 0) {
+                                    Write-Host "Successfully terminated process tree: $processId"
+                                }
+                                else {
+                                    Write-Host "Process tree $processId may already have stopped or exited."
+                                    Write-Host ($killOutput -join ' ')
+                                }
+                            }
+                            else {
+                                Write-Host "Invalid PID found in $name"
+                            }
+
+                            Remove-Item -LiteralPath $pidFile -Force
+                        }
+                    }
+
+                    # Remove temporary startup files.
+                    $launcher = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
+
+                    if (Test-Path -LiteralPath $launcher) {
+                        Remove-Item -LiteralPath $launcher -Force
+                    }
+
+                    $emptyInput = Join-Path $env:WORKSPACE '.jenkins-empty.stdin'
+
+                    if (Test-Path -LiteralPath $emptyInput) {
+                        Remove-Item -LiteralPath $emptyInput -Force
+                    }
+
+                    Write-Host 'Application process cleanup completed.'
+                '''
+            )
+
+            junit(
+                allowEmptyResults: true,
+                testResults: '**/target/surefire-reports/TEST-*.xml'
+            )
+
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'selenium-testing/target/surefire-reports',
+                reportFiles: 'index.html',
+                reportName: 'Selenium TestNG Report'
+            ])
+
+            archiveArtifacts(
+                artifacts: '*-jenkins*.log',
+                allowEmptyArchive: true
+            )
+        }
+    }
+}
+ -or
+                                    [int]$env:APP_PORT -lt 1024 -or
+                                    [int]$env:APP_PORT -gt 65535) {
+                                    throw "DOCKER_APP_PORT must be a TCP port between 1024 and 65535."
+                                }
+                            '''
+
+                            bat 'docker compose up -d --build'
+
+                            powershell '''
+                                $ErrorActionPreference = "Stop"
+                                $baseUrl = "http://127.0.0.1:$env:APP_PORT"
+                                $ready = $false
+
+                                for ($i = 0; $i -lt 45; $i++) {
+                                    try {
+                                        $response = Invoke-WebRequest -Uri "$baseUrl/" -UseBasicParsing -TimeoutSec 3
+                                        if ($response.StatusCode -eq 200) {
+                                            $ready = $true
+                                            break
+                                        }
+                                    }
+                                    catch {
+                                        Start-Sleep -Seconds 2
+                                    }
+                                }
+
+                                if (!$ready) {
+                                    docker compose ps
+                                    docker compose logs --tail 80
+                                    throw "Docker frontend did not become ready at $baseUrl"
+                                }
+
+                                $api = Invoke-WebRequest -Uri "$baseUrl/api/expenses" -UseBasicParsing -TimeoutSec 10
+                                if ($api.StatusCode -ne 200) {
+                                    throw "Docker backend API health check failed."
+                                }
+
+                                Write-Host "Docker frontend and proxied backend are responding at $baseUrl."
+                            '''
+
+                            dir('selenium-testing') {
+                                bat "mvn -B clean test -Dapp.base.url=http://127.0.0.1:${params.DOCKER_APP_PORT}"
+                            }
+                        }
+                        finally {
+                            echo 'Stopping Docker Compose containers...'
+                            bat(returnStatus: true, script: 'docker compose down --remove-orphans')
+                        }
+                    }
+                }
             }
         }
 
