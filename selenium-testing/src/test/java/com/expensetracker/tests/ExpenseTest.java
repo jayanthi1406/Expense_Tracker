@@ -1,4 +1,3 @@
-
 package com.expensetracker.tests;
 
 import java.time.LocalDate;
@@ -6,7 +5,6 @@ import java.time.Duration;
 
 import org.openqa.selenium.By;
 import org.openqa.selenium.JavascriptExecutor;
-
 import org.openqa.selenium.WebElement;
 import org.openqa.selenium.support.ui.ExpectedConditions;
 import org.openqa.selenium.support.ui.WebDriverWait;
@@ -20,13 +18,11 @@ public class ExpenseTest extends BaseTest {
     WebDriverWait wait;
     String testEmail;
 
-    // Open application
     private void openApp() {
-        driver.get("http://localhost:5500");
+        driver.get(appBaseUrl());
         wait = new WebDriverWait(driver, Duration.ofSeconds(10));
     }
 
-    // Register a new test user
     private void signup() {
         openApp();
 
@@ -47,7 +43,6 @@ public class ExpenseTest extends BaseTest {
         ));
     }
 
-    // Set date reliably and add an expense
     private void addExpense() {
         signup();
 
@@ -57,7 +52,6 @@ public class ExpenseTest extends BaseTest {
         driver.findElement(By.id("amount"))
                 .sendKeys("500");
 
-        // Set date using JavaScript to avoid date-format issues
         WebElement dateField = driver.findElement(By.id("date"));
         String today = LocalDate.now().toString();
 
@@ -68,33 +62,20 @@ public class ExpenseTest extends BaseTest {
                 dateField, today
         );
 
-        driver.findElement(By.id("category"))
-                .sendKeys("Food");
+        driver.findElement(By.id("category")).sendKeys("Food");
 
-        // Print form values before submission
         System.out.println("\n========== SELENIUM FORM VALUES ==========");
-
         System.out.println("DESCRIPTION: " +
-                driver.findElement(By.id("description"))
-                        .getDomProperty("value"));
-
+                driver.findElement(By.id("description")).getDomProperty("value"));
         System.out.println("AMOUNT: " +
-                driver.findElement(By.id("amount"))
-                        .getDomProperty("value"));
-
+                driver.findElement(By.id("amount")).getDomProperty("value"));
         System.out.println("CATEGORY: " +
-                driver.findElement(By.id("category"))
-                        .getDomProperty("value"));
-
-        System.out.println("DATE: " +
-                dateField.getDomProperty("value"));
-
+                driver.findElement(By.id("category")).getDomProperty("value"));
+        System.out.println("DATE: " + dateField.getDomProperty("value"));
         System.out.println("==========================================");
 
-        // Submit expense
         driver.findElement(By.id("submit-btn")).click();
 
-        // Wait for either success or error
         try {
             wait.until(ExpectedConditions.or(
                     ExpectedConditions.textToBePresentInElementLocated(
@@ -109,74 +90,48 @@ public class ExpenseTest extends BaseTest {
             System.out.println("Timed out waiting for expense response.");
         }
 
-        // Print diagnostics
         System.out.println("\n========== EXPENSE TEST DIAGNOSTICS ==========");
         System.out.println("CURRENT URL: " + driver.getCurrentUrl());
-
         System.out.println("EXPENSE TABLE: " +
                 driver.findElement(By.id("expense-tbody")).getText());
-
         System.out.println("GLOBAL ERROR: " +
                 driver.findElement(By.id("global-error")).getText());
-
         System.out.println("AUTH ERROR: " +
                 driver.findElement(By.id("auth-error")).getText());
-
         System.out.println("==============================================");
     }
 
-    // Test 1: Application launch
     @Test
     public void testApplicationLaunch() {
         openApp();
 
-        Assert.assertEquals(
-                driver.getTitle(),
-                "Expense Tracker"
-        );
-
-        Assert.assertTrue(
-                driver.findElement(By.id("auth-view")).isDisplayed()
-        );
+        Assert.assertEquals(driver.getTitle(), "Expense Tracker");
+        Assert.assertTrue(driver.findElement(By.id("auth-view")).isDisplayed());
     }
 
-    // Test 2: User signup
     @Test
     public void testUserSignup() {
         signup();
 
-        Assert.assertTrue(
-                driver.findElement(By.id("app-shell")).isDisplayed()
-        );
+        Assert.assertTrue(driver.findElement(By.id("app-shell")).isDisplayed());
     }
 
-    // Test 3: User login
     @Test
     public void testUserLogin() {
         signup();
 
         driver.findElement(By.id("logout-btn")).click();
-
-        driver.findElement(By.id("login-email"))
-                .sendKeys(testEmail);
-
-        driver.findElement(By.id("login-password"))
-                .sendKeys("test123");
-
-        driver.findElement(
-                By.xpath("//button[text()='Sign In']")
-        ).click();
+        driver.findElement(By.id("login-email")).sendKeys(testEmail);
+        driver.findElement(By.id("login-password")).sendKeys("test123");
+        driver.findElement(By.xpath("//button[text()='Sign In']")).click();
 
         wait.until(ExpectedConditions.visibilityOfElementLocated(
                 By.id("app-shell")
         ));
 
-        Assert.assertTrue(
-                driver.findElement(By.id("app-shell")).isDisplayed()
-        );
+        Assert.assertTrue(driver.findElement(By.id("app-shell")).isDisplayed());
     }
 
-    // Test 4: Add expense
     @Test
     public void testAddExpense() {
         addExpense();
@@ -189,7 +144,6 @@ public class ExpenseTest extends BaseTest {
         );
     }
 
-    // Test 5: Delete expense
     @Test
     public void testDeleteExpense() {
         addExpense();
@@ -198,10 +152,7 @@ public class ExpenseTest extends BaseTest {
                 By.cssSelector("#expense-tbody .btn-delete")
         ).size();
 
-        Assert.assertTrue(
-                before > 0,
-                "No expense available to delete."
-        );
+        Assert.assertTrue(before > 0, "No expense available to delete.");
 
         driver.findElements(
                 By.cssSelector("#expense-tbody .btn-delete")
@@ -220,7 +171,6 @@ public class ExpenseTest extends BaseTest {
         );
     }
 
-    // Test 6: Search expense
     @Test
     public void testSearchExpense() {
         addExpense();
@@ -240,17 +190,11 @@ public class ExpenseTest extends BaseTest {
         );
     }
 
-    // Test 7: Dashboard display
     @Test
     public void testDashboardTotal() {
         signup();
 
-        Assert.assertTrue(
-                driver.findElement(By.id("total-expenses")).isDisplayed()
-        );
-
-        Assert.assertTrue(
-                driver.findElement(By.id("transaction-count")).isDisplayed()
-        );
+        Assert.assertTrue(driver.findElement(By.id("total-expenses")).isDisplayed());
+        Assert.assertTrue(driver.findElement(By.id("transaction-count")).isDisplayed());
     }
 }
