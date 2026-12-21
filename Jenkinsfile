@@ -1,4 +1,3 @@
-
 pipeline {
     agent any
 
@@ -14,15 +13,14 @@ pipeline {
     }
 
     parameters {
-        booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube analysis (requires a configured Jenkins SonarQube server named below).')
-        string(name: 'SONARQUBE_SERVER', defaultValue: 'SonarQube', description: 'Exact SonarQube installation name from Manage Jenkins > System.')
-        booleanParam(name: 'WAIT_FOR_QUALITY_GATE', defaultValue: true, description: 'Wait for the SonarQube Quality Gate webhook result when RUN_SONAR is enabled.')
-        booleanParam(name: 'RUN_DOCKER_TESTS', defaultValue: false, description: 'Build the Docker Compose stack and run browser tests against it (requires Docker Desktop and Jenkins Docker access).')
-        string(name: 'DOCKER_APP_PORT', defaultValue: '8081', description: 'Host port for the Docker frontend. Keep 8081 to avoid ports 5500 and 8080.')
+        booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube analysis. Requires a configured Jenkins SonarQube installation.')
+        string(name: 'SONARQUBE_SERVER', defaultValue: 'SonarQube', description: 'Exact SonarQube installation name configured in Manage Jenkins > System.')
+        booleanParam(name: 'WAIT_FOR_QUALITY_GATE', defaultValue: false, description: 'Wait for the SonarQube Quality Gate after configuring its webhook.')
+        booleanParam(name: 'RUN_DOCKER_TESTS', defaultValue: false, description: 'Build Docker Compose and run Selenium against the containerized application.')
+        string(name: 'DOCKER_APP_PORT', defaultValue: '8081', description: 'Unused host port for the Docker frontend; keep 8081 unless occupied.')
     }
 
     stages {
-
         stage('Checkout') {
             steps {
                 checkout scm
@@ -32,8 +30,7 @@ pipeline {
 
         stage('Verify Windows Environment') {
             steps {
-                echo 'Checking Java, Maven, Python, Git and Chrome...'
-
+                echo 'Checking Java, Maven, Python, Git, Chrome and ChromeDriver...'
                 bat 'java -version'
                 bat 'mvn -version'
                 bat '"%PYTHON_EXE%" --version'
@@ -41,18 +38,23 @@ pipeline {
 
                 powershell '''
                     $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
-
                     if (!(Test-Path -LiteralPath $chrome -PathType Leaf)) {
                         throw "Google Chrome was not found at: $chrome"
                     }
 
                     $chromeVersion = (Get-Item -LiteralPath $chrome).VersionInfo.ProductVersion
-
                     if ([string]::IsNullOrWhiteSpace($chromeVersion)) {
                         throw "Unable to read Google Chrome version."
                     }
 
+                    $driver = $env:CHROMEDRIVER_PATH
+                    if ([string]::IsNullOrWhiteSpace($driver) -or
+                        !(Test-Path -LiteralPath $driver -PathType Leaf)) {
+                        throw "ChromeDriver was not found at: $driver"
+                    }
+
                     Write-Host "Google Chrome version: $chromeVersion"
+                    Write-Host "ChromeDriver path: $driver"
                 '''
 
                 echo 'Environment verification completed.'
@@ -62,7 +64,6 @@ pipeline {
         stage('Backend Build and Tests') {
             steps {
                 echo 'Building backend and running JUnit tests...'
-
                 dir('backend') {
                     bat 'mvn -B clean verify'
                 }
@@ -75,10 +76,9 @@ pipeline {
             }
             steps {
                 echo "Running SonarQube analysis using Jenkins installation: ${params.SONARQUBE_SERVER}"
-
                 withSonarQubeEnv("${params.SONARQUBE_SERVER}") {
                     dir('backend') {
-                        bat 'mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.5.0.6356:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
+                        bat 'mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
                     }
                 }
             }
@@ -101,43 +101,30 @@ pipeline {
             options {
                 timeout(time: 9, unit: 'MINUTES')
             }
-
             steps {
                 echo 'Starting Spring Boot backend and frontend server using detached Python processes...'
 
                 powershell '''
                     $ErrorActionPreference = "Stop"
 
-                    # Check that both required ports are available before starting either application.
                     foreach ($port in @(8080, 5500)) {
                         $listeners = @(
-                            Get-NetTCPConnection `
-                                -LocalPort $port `
-                                -State Listen `
-                                -ErrorAction SilentlyContinue
+                            Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
                         )
-
                         if ($listeners.Count -gt 0) {
                             $owners = @(
-                                $listeners |
-                                Select-Object -ExpandProperty OwningProcess -Unique
+                                $listeners | Select-Object -ExpandProperty OwningProcess -Unique
                             )
-
                             throw "Port $port is already in use. Process ID(s): $($owners -join ', ')"
                         }
                     }
 
-                    # Verify the Python executable configured for the Jenkins service.
                     $pythonExe = $env:PYTHON_EXE
-
                     if ([string]::IsNullOrWhiteSpace($pythonExe) -or
                         !(Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
                         throw "Python executable not found: $pythonExe"
                     }
 
-                    # Create a temporary Python launcher. It starts both application
-                    # processes with Windows detached-process flags, so Jenkins does
-                    # not wait for the long-running servers to exit.
                     $launcher = @'
 import os
 import subprocess
@@ -152,20 +139,15 @@ frontend_dir = workspace / "frontend"
 
 if not backend_jar.is_file():
     raise FileNotFoundError(f"Backend JAR not found: {backend_jar}")
-
 if not python_exe.is_file():
     raise FileNotFoundError(f"Python executable not found: {python_exe}")
-
 if not frontend_dir.is_dir():
     raise NotADirectoryError(f"Frontend directory not found: {frontend_dir}")
 
-# This combination was verified successfully in the Windows Jenkins diagnostic job.
 detached_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
 
 
 def launch_application(name, command, stdout_file, stderr_file, pid_file):
-    # Redirect all standard streams to files / DEVNULL so the child does not
-    # retain Jenkins' console or input handles.
     with stdout_file.open("wb") as stdout_handle, stderr_file.open("wb") as stderr_handle:
         process = subprocess.Popen(
             command,
@@ -176,7 +158,6 @@ def launch_application(name, command, stdout_file, stderr_file, pid_file):
             creationflags=detached_flags,
             close_fds=True,
         )
-
     pid_file.write_text(str(process.pid), encoding="ascii")
     print(f"{name} started. PID: {process.pid}", flush=True)
     return process
@@ -252,8 +233,6 @@ frontend = launch_application(
     workspace / ".frontend.pid",
 )
 
-# The backend may need time to initialize Spring Boot. The stage timeout
-# is longer than these readiness limits to leave room for Jenkins overhead.
 wait_for_http(
     "Backend",
     "http://127.0.0.1:8080/api/expenses",
@@ -278,10 +257,7 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                     $launcherPath = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
                     Set-Content -LiteralPath $launcherPath -Value $launcher -Encoding UTF8
 
-                    # Run only the short-lived launcher in the foreground.
-                    # The backend and frontend remain detached in their own processes.
                     & $pythonExe $launcherPath
-
                     if ($LASTEXITCODE -ne 0) {
                         throw "Python application launcher failed with exit code $LASTEXITCODE"
                     }
@@ -291,137 +267,49 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
             }
         }
 
+        stage('Selenium and TestNG Tests') {
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Running Selenium browser automation tests against local Windows services...'
+                dir('selenium-testing') {
+                    bat 'mvn -B clean test'
+                }
+            }
+        }
+
         stage('Docker Compose Integration') {
             when {
                 expression { params.RUN_DOCKER_TESTS }
             }
             options {
-                timeout(time: 20, unit: 'MINUTES')
+                timeout(time: 25, unit: 'MINUTES')
             }
             steps {
                 script {
                     withEnv(["APP_PORT=${params.DOCKER_APP_PORT}"]) {
                         try {
-                            echo 'Checking Docker and building the Compose application...'
+                            echo 'Checking Docker Desktop and Docker Compose...'
                             bat 'docker version'
                             bat 'docker compose version'
 
                             powershell '''
-                                if ($env:APP_PORT -notmatch '^\\d{2,5}
-            options {
-                timeout(time: 10, unit: 'MINUTES')
-            }
-
-            steps {
-                echo 'Running Selenium browser automation tests...'
-
-                timeout(time: 10, unit: 'MINUTES') {
-                    dir('selenium-testing') {
-                        bat 'mvn -B clean test'
-                    }
-                }
-            }
-        }
-    }
-
-    post {
-        always {
-            if (params.RUN_DOCKER_TESTS) {
-                echo 'Ensuring Docker Compose containers are stopped...'
-                bat(returnStatus: true, script: 'docker compose down --remove-orphans')
-            }
-
-            echo 'Cleaning up application processes and publishing test reports...'
-
-            powershell(
-                returnStatus: true,
-                script: '''
-                    $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
-
-                    # Terminate backend and frontend process trees.
-                    foreach ($name in @('.backend.pid', '.frontend.pid')) {
-
-                        $pidFile = Join-Path $env:WORKSPACE $name
-
-                        if (Test-Path -LiteralPath $pidFile) {
-
-                            $rawPid = Get-Content -LiteralPath $pidFile |
-                                Select-Object -First 1
-
-                            if ($rawPid -match '^[0-9]+$') {
-
-                                $processId = [int]$rawPid
-
-                                # /T terminates child processes as well.
-                                # /F forces termination.
-                                $killOutput = & $taskkill `
-                                    /PID $processId `
-                                    /T `
-                                    /F 2>&1
-
-                                $killExitCode = $LASTEXITCODE
-
-                                if ($killExitCode -eq 0) {
-                                    Write-Host "Successfully terminated process tree: $processId"
-                                }
-                                else {
-                                    Write-Host "Process tree $processId may already have stopped or exited."
-                                    Write-Host ($killOutput -join ' ')
-                                }
-                            }
-                            else {
-                                Write-Host "Invalid PID found in $name"
-                            }
-
-                            Remove-Item -LiteralPath $pidFile -Force
-                        }
-                    }
-
-                    # Remove temporary startup files.
-                    $launcher = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
-
-                    if (Test-Path -LiteralPath $launcher) {
-                        Remove-Item -LiteralPath $launcher -Force
-                    }
-
-                    $emptyInput = Join-Path $env:WORKSPACE '.jenkins-empty.stdin'
-
-                    if (Test-Path -LiteralPath $emptyInput) {
-                        Remove-Item -LiteralPath $emptyInput -Force
-                    }
-
-                    Write-Host 'Application process cleanup completed.'
-                '''
-            )
-
-            junit(
-                allowEmptyResults: true,
-                testResults: '**/target/surefire-reports/TEST-*.xml'
-            )
-
-            publishHTML(target: [
-                allowMissing: true,
-                alwaysLinkToLastBuild: true,
-                keepAll: true,
-                reportDir: 'selenium-testing/target/surefire-reports',
-                reportFiles: 'index.html',
-                reportName: 'Selenium TestNG Report'
-            ])
-
-            archiveArtifacts(
-                artifacts: '*-jenkins*.log',
-                allowEmptyArchive: true
-            )
-        }
-    }
-}
- -or
+                                if ($env:APP_PORT -notmatch '^\\d{2,5}$' -or
                                     [int]$env:APP_PORT -lt 1024 -or
                                     [int]$env:APP_PORT -gt 65535) {
                                     throw "DOCKER_APP_PORT must be a TCP port between 1024 and 65535."
                                 }
+
+                                $listeners = @(
+                                    Get-NetTCPConnection -LocalPort ([int]$env:APP_PORT) -State Listen -ErrorAction SilentlyContinue
+                                )
+                                if ($listeners.Count -gt 0) {
+                                    throw "Docker host port $env:APP_PORT is already in use."
+                                }
                             '''
 
+                            bat 'docker compose config'
                             bat 'docker compose up -d --build'
 
                             powershell '''
@@ -429,7 +317,7 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                                 $baseUrl = "http://127.0.0.1:$env:APP_PORT"
                                 $ready = $false
 
-                                for ($i = 0; $i -lt 45; $i++) {
+                                for ($i = 0; $i -lt 60; $i++) {
                                     try {
                                         $response = Invoke-WebRequest -Uri "$baseUrl/" -UseBasicParsing -TimeoutSec 3
                                         if ($response.StatusCode -eq 200) {
@@ -444,7 +332,7 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
 
                                 if (!$ready) {
                                     docker compose ps
-                                    docker compose logs --tail 80
+                                    docker compose logs --tail 100
                                     throw "Docker frontend did not become ready at $baseUrl"
                                 }
 
@@ -468,26 +356,15 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                 }
             }
         }
-
-        stage('Selenium and TestNG Tests') {
-            options {
-                timeout(time: 10, unit: 'MINUTES')
-            }
-
-            steps {
-                echo 'Running Selenium browser automation tests...'
-
-                timeout(time: 10, unit: 'MINUTES') {
-                    dir('selenium-testing') {
-                        bat 'mvn -B clean test'
-                    }
-                }
-            }
-        }
     }
 
     post {
         always {
+            if (params.RUN_DOCKER_TESTS) {
+                echo 'Ensuring Docker Compose containers are stopped...'
+                bat(returnStatus: true, script: 'docker compose down --remove-orphans')
+            }
+
             echo 'Cleaning up application processes and publishing test reports...'
 
             powershell(
@@ -495,27 +372,15 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                 script: '''
                     $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
 
-                    # Terminate backend and frontend process trees.
                     foreach ($name in @('.backend.pid', '.frontend.pid')) {
-
                         $pidFile = Join-Path $env:WORKSPACE $name
 
                         if (Test-Path -LiteralPath $pidFile) {
-
-                            $rawPid = Get-Content -LiteralPath $pidFile |
-                                Select-Object -First 1
+                            $rawPid = Get-Content -LiteralPath $pidFile | Select-Object -First 1
 
                             if ($rawPid -match '^[0-9]+$') {
-
                                 $processId = [int]$rawPid
-
-                                # /T terminates child processes as well.
-                                # /F forces termination.
-                                $killOutput = & $taskkill `
-                                    /PID $processId `
-                                    /T `
-                                    /F 2>&1
-
+                                $killOutput = & $taskkill /PID $processId /T /F 2>&1
                                 $killExitCode = $LASTEXITCODE
 
                                 if ($killExitCode -eq 0) {
@@ -534,17 +399,9 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                         }
                     }
 
-                    # Remove temporary startup files.
                     $launcher = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
-
                     if (Test-Path -LiteralPath $launcher) {
                         Remove-Item -LiteralPath $launcher -Force
-                    }
-
-                    $emptyInput = Join-Path $env:WORKSPACE '.jenkins-empty.stdin'
-
-                    if (Test-Path -LiteralPath $emptyInput) {
-                        Remove-Item -LiteralPath $emptyInput -Force
                     }
 
                     Write-Host 'Application process cleanup completed.'
