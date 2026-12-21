@@ -1,0 +1,24 @@
+# Maven build output
+**/target/
+
+# Eclipse project metadata
+.metadata/
+**/.project
+**/.classpath
+**/.settings/
+
+# Eclipse compiled output
+**/bin/
+
+# Java compiled files and logs
+**/*.class
+**/*.log
+
+# Operating system files
+.DS_Store
+Thumbs.db
+
+# Jenkins process ID files
+*.pid
+# Local environment secrets
+.env

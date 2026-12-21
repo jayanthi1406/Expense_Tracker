@@ -9,13 +9,12 @@ public class BrowserTest extends BaseTest {
 
     @Test
     public void launchExpenseTracker() {
-
-        driver.get("http://localhost:5500");
+        driver.get(appBaseUrl());
 
         String title = driver.getTitle();
 
         Assert.assertEquals(title, "Expense Tracker");
 
-        System.out.println("Expense Tracker launched successfully!");
+        System.out.println("Expense Tracker launched successfully at " + appBaseUrl());
     }
 }

@@ -1,0 +1,27 @@
+name: expense-tracker
+
+services:
+  backend:
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/expense-tracker-backend:${IMAGE_TAG:-latest}
+    environment:
+      SERVER_PORT: "8080"
+    expose:
+      - "8080"
+    restart: unless-stopped
+    networks:
+      - expense-tracker
+
+  frontend:
+    image: ${DOCKERHUB_USERNAME:?Set DOCKERHUB_USERNAME}/expense-tracker-frontend:${IMAGE_TAG:-latest}
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8081}:80"
+    restart: unless-stopped
+    networks:
+      - expense-tracker
+
+networks:
+  expense-tracker:
+    driver: bridge

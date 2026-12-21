@@ -1,0 +1,440 @@
+pipeline {
+    agent any
+
+    environment {
+        PYTHON_EXE = 'C:/Users/pjaya/AppData/Local/Python/pythoncore-3.11-64/python.exe'
+        CHROMEDRIVER_PATH = 'C:/Tools/chromedriver/chromedriver.exe'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+    }
+
+    parameters {
+        booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube analysis. Requires a configured Jenkins SonarQube installation.')
+        string(name: 'SONARQUBE_SERVER', defaultValue: 'SonarQube', description: 'Exact SonarQube installation name configured in Manage Jenkins > System.')
+        booleanParam(name: 'WAIT_FOR_QUALITY_GATE', defaultValue: false, description: 'Wait for the SonarQube Quality Gate after configuring its webhook.')
+        booleanParam(name: 'RUN_DOCKER_TESTS', defaultValue: false, description: 'Build Docker Compose and run Selenium against the containerized application.')
+        string(name: 'DOCKER_APP_PORT', defaultValue: '8081', description: 'Unused host port for the Docker frontend; keep 8081 unless occupied.')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo 'Repository checked out successfully.'
+            }
+        }
+
+        stage('Verify Windows Environment') {
+            steps {
+                echo 'Checking Java, Maven, Python, Git, Chrome and ChromeDriver...'
+                bat 'java -version'
+                bat 'mvn -version'
+                bat '"%PYTHON_EXE%" --version'
+                bat 'git --version'
+
+                powershell '''
+                    $chrome = Join-Path $env:ProgramFiles 'Google/Chrome/Application/chrome.exe'
+                    if (!(Test-Path -LiteralPath $chrome -PathType Leaf)) {
+                        throw "Google Chrome was not found at: $chrome"
+                    }
+
+                    $chromeVersion = (Get-Item -LiteralPath $chrome).VersionInfo.ProductVersion
+                    if ([string]::IsNullOrWhiteSpace($chromeVersion)) {
+                        throw "Unable to read Google Chrome version."
+                    }
+
+                    $driver = $env:CHROMEDRIVER_PATH
+                    if ([string]::IsNullOrWhiteSpace($driver) -or
+                        !(Test-Path -LiteralPath $driver -PathType Leaf)) {
+                        throw "ChromeDriver was not found at: $driver"
+                    }
+
+                    Write-Host "Google Chrome version: $chromeVersion"
+                    Write-Host "ChromeDriver path: $driver"
+                '''
+
+                echo 'Environment verification completed.'
+            }
+        }
+
+        stage('Backend Build and Tests') {
+            steps {
+                echo 'Building backend and running JUnit tests...'
+                dir('backend') {
+                    bat 'mvn -B clean verify'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            when {
+                expression { params.RUN_SONAR }
+            }
+            steps {
+                echo "Running SonarQube analysis using Jenkins installation: ${params.SONARQUBE_SERVER}"
+                withSonarQubeEnv("${params.SONARQUBE_SERVER}") {
+                    dir('backend') {
+                        bat 'mvn -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
+                    }
+                }
+            }
+        }
+
+        stage('SonarQube Quality Gate') {
+            when {
+                expression { params.RUN_SONAR && params.WAIT_FOR_QUALITY_GATE }
+            }
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Waiting for the SonarQube Quality Gate webhook...'
+                waitForQualityGate abortPipeline: true
+            }
+        }
+
+        stage('Start Backend and Frontend') {
+            options {
+                timeout(time: 9, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Starting Spring Boot backend and frontend server using detached Python processes...'
+
+                powershell '''
+                    $ErrorActionPreference = "Stop"
+
+                    foreach ($port in @(8080, 5500)) {
+                        $listeners = @(
+                            Get-NetTCPConnection -LocalPort $port -State Listen -ErrorAction SilentlyContinue
+                        )
+                        if ($listeners.Count -gt 0) {
+                            $owners = @(
+                                $listeners | Select-Object -ExpandProperty OwningProcess -Unique
+                            )
+                            throw "Port $port is already in use. Process ID(s): $($owners -join ', ')"
+                        }
+                    }
+
+                    $pythonExe = $env:PYTHON_EXE
+                    if ([string]::IsNullOrWhiteSpace($pythonExe) -or
+                        !(Test-Path -LiteralPath $pythonExe -PathType Leaf)) {
+                        throw "Python executable not found: $pythonExe"
+                    }
+
+                    $launcher = @'
+import os
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+workspace = Path(os.environ["WORKSPACE"])
+python_exe = Path(os.environ["PYTHON_EXE"])
+backend_jar = workspace / "backend" / "target" / "expense-tracker-0.0.1-SNAPSHOT.jar"
+frontend_dir = workspace / "frontend"
+
+if not backend_jar.is_file():
+    raise FileNotFoundError(f"Backend JAR not found: {backend_jar}")
+if not python_exe.is_file():
+    raise FileNotFoundError(f"Python executable not found: {python_exe}")
+if not frontend_dir.is_dir():
+    raise NotADirectoryError(f"Frontend directory not found: {frontend_dir}")
+
+detached_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+
+
+def launch_application(name, command, stdout_file, stderr_file, pid_file):
+    with stdout_file.open("wb") as stdout_handle, stderr_file.open("wb") as stderr_handle:
+        process = subprocess.Popen(
+            command,
+            cwd=str(workspace),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_handle,
+            stderr=stderr_handle,
+            creationflags=detached_flags,
+            close_fds=True,
+        )
+    pid_file.write_text(str(process.pid), encoding="ascii")
+    print(f"{name} started. PID: {process.pid}", flush=True)
+    return process
+
+
+def read_log_tail(path, max_lines=40):
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\\n".join(lines[-max_lines:]) or "(Log file is empty)"
+    except OSError as error:
+        return f"(Unable to read log: {error})"
+
+
+def wait_for_http(name, url, timeout_seconds, process, stdout_file, stderr_file):
+    deadline = time.monotonic() + timeout_seconds
+    last_error = "No response received yet"
+
+    while time.monotonic() < deadline:
+        exit_code = process.poll()
+        if exit_code is not None:
+            raise RuntimeError(
+                f"{name} exited before becoming ready (exit code {exit_code}).\\n"
+                f"STDOUT:\\n{read_log_tail(stdout_file)}\\n"
+                f"STDERR:\\n{read_log_tail(stderr_file)}"
+            )
+
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                if response.status == 200:
+                    print(f"{name} is responding successfully at {url}.", flush=True)
+                    return
+                last_error = f"Unexpected HTTP status: {response.status}"
+        except Exception as error:
+            last_error = repr(error)
+
+        time.sleep(2)
+
+    raise TimeoutError(
+        f"{name} did not become ready within {timeout_seconds} seconds. "
+        f"Last request error: {last_error}\\n"
+        f"STDOUT:\\n{read_log_tail(stdout_file)}\\n"
+        f"STDERR:\\n{read_log_tail(stderr_file)}"
+    )
+
+
+backend_stdout = workspace / "backend-jenkins.out.log"
+backend_stderr = workspace / "backend-jenkins.err.log"
+frontend_stdout = workspace / "frontend-jenkins.out.log"
+frontend_stderr = workspace / "frontend-jenkins.err.log"
+
+backend = launch_application(
+    "Backend",
+    ["java.exe", "-jar", str(backend_jar)],
+    backend_stdout,
+    backend_stderr,
+    workspace / ".backend.pid",
+)
+
+frontend = launch_application(
+    "Frontend",
+    [
+        str(python_exe),
+        "-m",
+        "http.server",
+        "5500",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        str(frontend_dir),
+    ],
+    frontend_stdout,
+    frontend_stderr,
+    workspace / ".frontend.pid",
+)
+
+wait_for_http(
+    "Backend",
+    "http://127.0.0.1:8080/api/expenses",
+    300,
+    backend,
+    backend_stdout,
+    backend_stderr,
+)
+
+wait_for_http(
+    "Frontend",
+    "http://127.0.0.1:5500/",
+    45,
+    frontend,
+    frontend_stdout,
+    frontend_stderr,
+)
+
+print("Backend and frontend are ready for Selenium tests.", flush=True)
+'@
+
+                    $launcherPath = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
+                    Set-Content -LiteralPath $launcherPath -Value $launcher -Encoding UTF8
+
+                    & $pythonExe $launcherPath
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Python application launcher failed with exit code $LASTEXITCODE"
+                    }
+                '''
+
+                echo 'Backend and frontend startup completed successfully.'
+            }
+        }
+
+        stage('Selenium and TestNG Tests') {
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Running Selenium browser automation tests against local Windows services...'
+                dir('selenium-testing') {
+                    bat 'mvn -B clean test'
+                }
+            }
+        }
+
+        stage('Docker Compose Integration') {
+            when {
+                expression { params.RUN_DOCKER_TESTS }
+            }
+            options {
+                timeout(time: 25, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    withEnv(["APP_PORT=${params.DOCKER_APP_PORT}"]) {
+                        try {
+                            echo 'Checking Docker Desktop and Docker Compose...'
+                            bat 'docker version'
+                            bat 'docker compose version'
+
+                            powershell '''
+                                if ($env:APP_PORT -notmatch '^\\d{2,5}$' -or
+                                    [int]$env:APP_PORT -lt 1024 -or
+                                    [int]$env:APP_PORT -gt 65535) {
+                                    throw "DOCKER_APP_PORT must be a TCP port between 1024 and 65535."
+                                }
+
+                                $listeners = @(
+                                    Get-NetTCPConnection -LocalPort ([int]$env:APP_PORT) -State Listen -ErrorAction SilentlyContinue
+                                )
+                                if ($listeners.Count -gt 0) {
+                                    throw "Docker host port $env:APP_PORT is already in use."
+                                }
+                            '''
+
+                            bat 'docker compose config'
+                            bat 'docker compose up -d --build'
+
+                            powershell '''
+                                $ErrorActionPreference = "Stop"
+                                $baseUrl = "http://127.0.0.1:$env:APP_PORT"
+                                $ready = $false
+
+                                for ($i = 0; $i -lt 60; $i++) {
+                                    try {
+                                        $response = Invoke-WebRequest -Uri "$baseUrl/" -UseBasicParsing -TimeoutSec 3
+                                        if ($response.StatusCode -eq 200) {
+                                            $ready = $true
+                                            break
+                                        }
+                                    }
+                                    catch {
+                                        Start-Sleep -Seconds 2
+                                    }
+                                }
+
+                                if (!$ready) {
+                                    docker compose ps
+                                    docker compose logs --tail 100
+                                    throw "Docker frontend did not become ready at $baseUrl"
+                                }
+
+                                $api = Invoke-WebRequest -Uri "$baseUrl/api/expenses" -UseBasicParsing -TimeoutSec 10
+                                if ($api.StatusCode -ne 200) {
+                                    throw "Docker backend API health check failed."
+                                }
+
+                                Write-Host "Docker frontend and proxied backend are responding at $baseUrl."
+                            '''
+
+                            dir('selenium-testing') {
+                                bat 'mvn -B clean test -Dapp.base.url=http://127.0.0.1:%APP_PORT%'
+                            }
+                        }
+                        finally {
+                            echo 'Stopping Docker Compose containers...'
+                            bat(returnStatus: true, script: 'docker compose down --remove-orphans')
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            if (params.RUN_DOCKER_TESTS) {
+                echo 'Ensuring Docker Compose containers are stopped...'
+                bat(returnStatus: true, script: 'docker compose down --remove-orphans')
+            }
+
+            echo 'Cleaning up application processes and publishing test reports...'
+
+            powershell(
+                returnStatus: true,
+                script: '''
+                    $taskkill = Join-Path $env:SystemRoot 'System32/taskkill.exe'
+
+                    foreach ($name in @('.backend.pid', '.frontend.pid')) {
+                        $pidFile = Join-Path $env:WORKSPACE $name
+
+                        if (Test-Path -LiteralPath $pidFile) {
+                            $rawPid = Get-Content -LiteralPath $pidFile | Select-Object -First 1
+
+                            if ($rawPid -match '^[0-9]+$') {
+                                $processId = [int]$rawPid
+                                $killOutput = & $taskkill /PID $processId /T /F 2>&1
+                                $killExitCode = $LASTEXITCODE
+
+                                if ($killExitCode -eq 0) {
+                                    Write-Host "Successfully terminated process tree: $processId"
+                                }
+                                else {
+                                    Write-Host "Process tree $processId may already have stopped or exited."
+                                    Write-Host ($killOutput -join ' ')
+                                }
+                            }
+                            else {
+                                Write-Host "Invalid PID found in $name"
+                            }
+
+                            Remove-Item -LiteralPath $pidFile -Force
+                        }
+                    }
+
+                    $launcher = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
+                    if (Test-Path -LiteralPath $launcher) {
+                        Remove-Item -LiteralPath $launcher -Force
+                    }
+
+                    Write-Host 'Application process cleanup completed.'
+                '''
+            )
+
+            junit(
+                allowEmptyResults: true,
+                testResults: '**/target/surefire-reports/TEST-*.xml'
+            )
+
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'backend/target/site/jacoco',
+                reportFiles: 'index.html',
+                reportName: 'Backend JaCoCo Coverage'
+            ])
+
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'selenium-testing/target/surefire-reports',
+                reportFiles: 'index.html',
+                reportName: 'Selenium TestNG Report'
+            ])
+
+            archiveArtifacts(
+                artifacts: '*-jenkins*.log',
+                allowEmptyArchive: true
+            )
+        }
+    }
+}
