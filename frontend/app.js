@@ -1,5 +1,9 @@
-// Easy-to-edit Spring Boot backend base URL
-export const API_BASE_URL = "http://localhost:8080";
+// Local development serves the frontend on 5500/5173 and calls Spring Boot directly.
+// Docker/production serves it through Nginx, which proxies /api to the backend service.
+const LOCAL_DEV_PORTS = new Set(["5500", "5173"]);
+export const API_BASE_URL = LOCAL_DEV_PORTS.has(window.location.port)
+  ? "http://localhost:8080"
+  : "";
 const EXPENSES_ENDPOINT = `${API_BASE_URL}/api/expenses`;
 
 const ACCOUNTS_KEY = "expense_tracker_accounts";
