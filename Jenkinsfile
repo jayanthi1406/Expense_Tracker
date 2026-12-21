@@ -148,7 +148,7 @@ def launch_application(name, command, stdout_file, stderr_file, pid_file):
 def read_log_tail(path, max_lines=40):
     try:
         lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-        return "\n".join(lines[-max_lines:]) or "(Log file is empty)"
+        return "\\n".join(lines[-max_lines:]) or "(Log file is empty)"
     except OSError as error:
         return f"(Unable to read log: {error})"
 
@@ -161,9 +161,9 @@ def wait_for_http(name, url, timeout_seconds, process, stdout_file, stderr_file)
         exit_code = process.poll()
         if exit_code is not None:
             raise RuntimeError(
-                f"{name} exited before becoming ready (exit code {exit_code}).\n"
-                f"STDOUT:\n{read_log_tail(stdout_file)}\n"
-                f"STDERR:\n{read_log_tail(stderr_file)}"
+                f"{name} exited before becoming ready (exit code {exit_code}).\\n"
+                f"STDOUT:\\n{read_log_tail(stdout_file)}\\n"
+                f"STDERR:\\n{read_log_tail(stderr_file)}"
             )
 
         try:
@@ -179,9 +179,9 @@ def wait_for_http(name, url, timeout_seconds, process, stdout_file, stderr_file)
 
     raise TimeoutError(
         f"{name} did not become ready within {timeout_seconds} seconds. "
-        f"Last request error: {last_error}\n"
-        f"STDOUT:\n{read_log_tail(stdout_file)}\n"
-        f"STDERR:\n{read_log_tail(stderr_file)}"
+        f"Last request error: {last_error}\\n"
+        f"STDOUT:\\n{read_log_tail(stdout_file)}\\n"
+        f"STDERR:\\n{read_log_tail(stderr_file)}"
     )
 
 
