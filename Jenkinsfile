@@ -345,7 +345,7 @@ print("Backend and frontend are ready for Selenium tests.", flush=True)
                             '''
 
                             dir('selenium-testing') {
-                                bat "mvn -B clean test -Dapp.base.url=http://127.0.0.1:${params.DOCKER_APP_PORT}"
+                                bat 'mvn -B clean test -Dapp.base.url=http://127.0.0.1:%APP_PORT%'
                             }
                         }
                         finally {
