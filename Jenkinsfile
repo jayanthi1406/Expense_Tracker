@@ -62,16 +62,16 @@ pipeline {
 
         stage('Start Backend and Frontend') {
             options {
-                timeout(time: 7, unit: 'MINUTES')
+                timeout(time: 9, unit: 'MINUTES')
             }
 
             steps {
-                echo 'Starting Spring Boot backend and frontend server...'
+                echo 'Starting Spring Boot backend and frontend server using detached Python processes...'
 
                 powershell '''
                     $ErrorActionPreference = "Stop"
 
-                    # Check that both required ports are available.
+                    # Check that both required ports are available before starting either application.
                     foreach ($port in @(8080, 5500)) {
                         $listeners = @(
                             Get-NetTCPConnection `
@@ -90,47 +90,7 @@ pipeline {
                         }
                     }
 
-                    # Create an empty input file.
-                    # This prevents background applications from inheriting
-                    # Jenkins' standard input stream.
-                    $emptyInput = Join-Path $env:WORKSPACE '.jenkins-empty.stdin'
-
-                    [System.IO.File]::WriteAllText(
-                        $emptyInput,
-                        [string]::Empty
-                    )
-
-                    # Locate the executable backend JAR.
-                    $backendJar = Join-Path $env:WORKSPACE 'backend/target/expense-tracker-0.0.1-SNAPSHOT.jar'
-
-                    if (!(Test-Path -LiteralPath $backendJar -PathType Leaf)) {
-                        throw "Backend JAR not found: $backendJar"
-                    }
-
-                    # Prepare backend log files.
-                    $backendOut = Join-Path $env:WORKSPACE 'backend-jenkins.out.log'
-                    $backendErr = Join-Path $env:WORKSPACE 'backend-jenkins.err.log'
-
-                    # Start the Spring Boot backend as a detached process.
-                    $backendArgs = "-jar `"$backendJar`""
-
-                    $backend = Start-Process `
-                        -FilePath 'java.exe' `
-                        -ArgumentList $backendArgs `
-                        -WorkingDirectory $env:WORKSPACE `
-                        -PassThru `
-                        -WindowStyle Hidden `
-                        -RedirectStandardInput $emptyInput `
-                        -RedirectStandardOutput $backendOut `
-                        -RedirectStandardError $backendErr
-
-                    Set-Content `
-                        -Path (Join-Path $env:WORKSPACE '.backend.pid') `
-                        -Value $backend.Id
-
-                    Write-Host "Backend process started. PID: $($backend.Id)"
-
-                    # Verify Python executable.
+                    # Verify the Python executable configured for the Jenkins service.
                     $pythonExe = $env:PYTHON_EXE
 
                     if ([string]::IsNullOrWhiteSpace($pythonExe) -or
@@ -138,109 +98,159 @@ pipeline {
                         throw "Python executable not found: $pythonExe"
                     }
 
-                    & $pythonExe --version
+                    # Create a temporary Python launcher. It starts both application
+                    # processes with Windows detached-process flags, so Jenkins does
+                    # not wait for the long-running servers to exit.
+                    $launcher = @'
+import os
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+workspace = Path(os.environ["WORKSPACE"])
+python_exe = Path(os.environ["PYTHON_EXE"])
+backend_jar = workspace / "backend" / "target" / "expense-tracker-0.0.1-SNAPSHOT.jar"
+frontend_dir = workspace / "frontend"
+
+if not backend_jar.is_file():
+    raise FileNotFoundError(f"Backend JAR not found: {backend_jar}")
+
+if not python_exe.is_file():
+    raise FileNotFoundError(f"Python executable not found: {python_exe}")
+
+if not frontend_dir.is_dir():
+    raise NotADirectoryError(f"Frontend directory not found: {frontend_dir}")
+
+# This combination was verified successfully in the Windows Jenkins diagnostic job.
+detached_flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP
+
+
+def launch_application(name, command, stdout_file, stderr_file, pid_file):
+    # Redirect all standard streams to files / DEVNULL so the child does not
+    # retain Jenkins' console or input handles.
+    with stdout_file.open("wb") as stdout_handle, stderr_file.open("wb") as stderr_handle:
+        process = subprocess.Popen(
+            command,
+            cwd=str(workspace),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_handle,
+            stderr=stderr_handle,
+            creationflags=detached_flags,
+            close_fds=True,
+        )
+
+    pid_file.write_text(str(process.pid), encoding="ascii")
+    print(f"{name} started. PID: {process.pid}", flush=True)
+    return process
+
+
+def read_log_tail(path, max_lines=40):
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        return "\n".join(lines[-max_lines:]) or "(Log file is empty)"
+    except OSError as error:
+        return f"(Unable to read log: {error})"
+
+
+def wait_for_http(name, url, timeout_seconds, process, stdout_file, stderr_file):
+    deadline = time.monotonic() + timeout_seconds
+    last_error = "No response received yet"
+
+    while time.monotonic() < deadline:
+        exit_code = process.poll()
+        if exit_code is not None:
+            raise RuntimeError(
+                f"{name} exited before becoming ready (exit code {exit_code}).\n"
+                f"STDOUT:\n{read_log_tail(stdout_file)}\n"
+                f"STDERR:\n{read_log_tail(stderr_file)}"
+            )
+
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                if response.status == 200:
+                    print(f"{name} is responding successfully at {url}.", flush=True)
+                    return
+                last_error = f"Unexpected HTTP status: {response.status}"
+        except Exception as error:
+            last_error = repr(error)
+
+        time.sleep(2)
+
+    raise TimeoutError(
+        f"{name} did not become ready within {timeout_seconds} seconds. "
+        f"Last request error: {last_error}\n"
+        f"STDOUT:\n{read_log_tail(stdout_file)}\n"
+        f"STDERR:\n{read_log_tail(stderr_file)}"
+    )
+
+
+backend_stdout = workspace / "backend-jenkins.out.log"
+backend_stderr = workspace / "backend-jenkins.err.log"
+frontend_stdout = workspace / "frontend-jenkins.out.log"
+frontend_stderr = workspace / "frontend-jenkins.err.log"
+
+backend = launch_application(
+    "Backend",
+    ["java.exe", "-jar", str(backend_jar)],
+    backend_stdout,
+    backend_stderr,
+    workspace / ".backend.pid",
+)
+
+frontend = launch_application(
+    "Frontend",
+    [
+        str(python_exe),
+        "-m",
+        "http.server",
+        "5500",
+        "--bind",
+        "127.0.0.1",
+        "--directory",
+        str(frontend_dir),
+    ],
+    frontend_stdout,
+    frontend_stderr,
+    workspace / ".frontend.pid",
+)
+
+# The backend may need time to initialize Spring Boot. The stage timeout
+# is longer than these readiness limits to leave room for Jenkins overhead.
+wait_for_http(
+    "Backend",
+    "http://127.0.0.1:8080/api/expenses",
+    300,
+    backend,
+    backend_stdout,
+    backend_stderr,
+)
+
+wait_for_http(
+    "Frontend",
+    "http://127.0.0.1:5500/",
+    45,
+    frontend,
+    frontend_stdout,
+    frontend_stderr,
+)
+
+print("Backend and frontend are ready for Selenium tests.", flush=True)
+'@
+
+                    $launcherPath = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
+                    Set-Content -LiteralPath $launcherPath -Value $launcher -Encoding UTF8
+
+                    # Run only the short-lived launcher in the foreground.
+                    # The backend and frontend remain detached in their own processes.
+                    & $pythonExe $launcherPath
 
                     if ($LASTEXITCODE -ne 0) {
-                        throw "Python execution failed."
+                        throw "Python application launcher failed with exit code $LASTEXITCODE"
                     }
-
-                    # Prepare frontend log files.
-                    $frontendDir = Join-Path $env:WORKSPACE 'frontend'
-                    $frontendOut = Join-Path $env:WORKSPACE 'frontend-jenkins.out.log'
-                    $frontendErr = Join-Path $env:WORKSPACE 'frontend-jenkins.err.log'
-
-                    # Start the frontend HTTP server as a detached process.
-                    $frontendArgs = "-m http.server 5500 --bind 127.0.0.1 --directory `"$frontendDir`""
-
-                    $frontend = Start-Process `
-                        -FilePath $pythonExe `
-                        -ArgumentList $frontendArgs `
-                        -WorkingDirectory $env:WORKSPACE `
-                        -PassThru `
-                        -WindowStyle Hidden `
-                        -RedirectStandardInput $emptyInput `
-                        -RedirectStandardOutput $frontendOut `
-                        -RedirectStandardError $frontendErr
-
-                    Set-Content `
-                        -Path (Join-Path $env:WORKSPACE '.frontend.pid') `
-                        -Value $frontend.Id
-
-                    Write-Host "Frontend process started. PID: $($frontend.Id)"
-
-                    # Wait for the backend API to become ready.
-                    $backendReady = $false
-
-                    for ($i = 0; $i -lt 60; $i++) {
-                        try {
-                            $response = Invoke-WebRequest `
-                                -Uri 'http://127.0.0.1:8080/api/expenses' `
-                                -UseBasicParsing `
-                                -TimeoutSec 3
-
-                            if ($response.StatusCode -eq 200) {
-                                $backendReady = $true
-                                break
-                            }
-                        }
-                        catch {
-                            Start-Sleep -Seconds 2
-                        }
-                    }
-
-                    if (!$backendReady) {
-                        Write-Host 'Backend startup logs:'
-
-                        if (Test-Path $backendOut) {
-                            Get-Content $backendOut -Tail 40
-                        }
-
-                        if (Test-Path $backendErr) {
-                            Get-Content $backendErr -Tail 40
-                        }
-
-                        throw 'Backend did not become ready on port 8080.'
-                    }
-
-                    Write-Host 'Backend API is responding successfully.'
-
-                    # Wait for the frontend HTTP server to become ready.
-                    $frontendReady = $false
-
-                    for ($i = 0; $i -lt 15; $i++) {
-                        try {
-                            $response = Invoke-WebRequest `
-                                -Uri 'http://127.0.0.1:5500/' `
-                                -UseBasicParsing `
-                                -TimeoutSec 3
-
-                            if ($response.StatusCode -eq 200) {
-                                $frontendReady = $true
-                                break
-                            }
-                        }
-                        catch {
-                            Start-Sleep -Seconds 2
-                        }
-                    }
-
-                    if (!$frontendReady) {
-                        if (Test-Path $frontendErr) {
-                            Get-Content $frontendErr -Tail 40
-                        }
-
-                        throw 'Frontend did not become ready on port 5500.'
-                    }
-
-                    Write-Host 'Frontend server is responding successfully.'
-                    Write-Host 'Backend and frontend are ready for Selenium tests.'
-
-                    # Explicitly terminate the startup PowerShell process
-                    # with a success exit code after completing initialization.
-                    exit 0
                 '''
 
-                echo 'Backend and frontend startup step completed successfully.'
+                echo 'Backend and frontend startup completed successfully.'
             }
         }
 
@@ -309,7 +319,13 @@ pipeline {
                         }
                     }
 
-                    # Remove the temporary standard input file.
+                    # Remove temporary startup files.
+                    $launcher = Join-Path $env:WORKSPACE '.jenkins-start-apps.py'
+
+                    if (Test-Path -LiteralPath $launcher) {
+                        Remove-Item -LiteralPath $launcher -Force
+                    }
+
                     $emptyInput = Join-Path $env:WORKSPACE '.jenkins-empty.stdin'
 
                     if (Test-Path -LiteralPath $emptyInput) {
