@@ -9,6 +9,8 @@ This branch contains the Windows Jenkins pipeline, backend unit tests, Selenium/
 - `selenium-testing/`: Selenium 4 and TestNG browser automation.
 - `Jenkinsfile`: declarative Jenkins CI pipeline.
 - `compose.yaml`: Docker Compose deployment (frontend + backend).
+- `compose.sonar.yaml`: optional SonarQube Community Build + PostgreSQL stack.
+- `.env.example`: sample local SonarQube database settings (never commit your real `.env`).
 
 The backend currently uses in-memory expense storage. Data is not persisted when the backend container/process is restarted.
 
@@ -112,11 +114,51 @@ When the Jenkins SonarQube installation and webhook are ready, run the job with:
 - `SONARQUBE_SERVER = SonarQube` (or the exact installation name)
 - `WAIT_FOR_QUALITY_GATE = true`
 
-The scanner runs against the backend Maven project. The scanner version is pinned to 5.5.0.6356.
+The scanner runs against the backend Maven project. The scanner version is pinned to 5.8.0.7211.
+
+#### Start a local SonarQube server with Docker
+
+From the repository root, create a private local environment file:
+
+```powershell
+Copy-Item .env.example .env
+notepad .env
+```
+
+Replace the example database password with a strong local password. The root `.gitignore` excludes `.env`.
+
+Start SonarQube and PostgreSQL:
+
+```powershell
+docker compose -f compose.sonar.yaml config
+docker compose -f compose.sonar.yaml up -d
+docker compose -f compose.sonar.yaml ps
+docker compose -f compose.sonar.yaml logs -f sonarqube
+```
+
+When SonarQube has finished starting, open `http://localhost:9000`. Complete the initial administrator password change, create the `expense-tracker` project and generate an analysis token.
+
+In Jenkins, configure the SonarQube Scanner for Jenkins plugin and add a SonarQube installation named `SonarQube` (or set the job parameter to the exact name you choose). Set the server URL to `http://localhost:9000` when Jenkins and Docker Desktop are on the same Windows host, and store the generated token in Jenkins credentials. Do not put the token into the Jenkinsfile or repository.
+
+For Quality Gate waiting, add a SonarQube webhook pointing to the Jenkins host address reachable from the SonarQube container, for example:
+
+```text
+http://host.docker.internal:<JENKINS_PORT>/sonarqube-webhook/
+```
+
+Replace `<JENKINS_PORT>` with the actual Jenkins HTTP port. The trailing slash is required. Enable `WAIT_FOR_QUALITY_GATE` only after verifying the webhook can reach Jenkins.
+
+Stop the local SonarQube stack when it is no longer needed:
+
+```powershell
+docker compose -f compose.sonar.yaml down
+```
+
+Keep its named volumes if you want to preserve SonarQube projects and analysis history. Use `docker compose -f compose.sonar.yaml down -v` only when you intentionally want to delete that data.
 
 ### Optional Docker integration test
 
-The Docker stage is opt-in and requires Docker Desktop running and the Jenkins service account able to execute Docker CLI commands against the Docker daemon.
+The Docker stage is opt-in and requires Docker Desktop running and the Jenkins service account able to execute Docker CLI commands against the Docker daemon. Verify this from a Jenkins build (`docker version`), not only from Jayanti's interactive PowerShell window.
 
 Run the job with:
 
