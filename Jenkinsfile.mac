@@ -1,0 +1,367 @@
+pipeline {
+    agent any
+
+    environment {
+        // Explicit paths are needed because Jenkins started as a macOS LaunchAgent
+        // may not inherit the interactive Terminal PATH.
+        JAVA_HOME = '/opt/homebrew/Cellar/openjdk@25/25.0.5.1/libexec/openjdk.jdk/Contents/Home'
+        MAVEN_HOME = '/Users/jusujan/.local/opt/maven'
+        PYTHON_EXE = '/Library/Frameworks/Python.framework/Versions/3.13/bin/python3'
+        CHROME_BIN = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+        PATH = '/opt/homebrew/Cellar/openjdk@25/25.0.5.1/libexec/openjdk.jdk/Contents/Home/bin:/Users/jusujan/.local/opt/maven/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
+    }
+
+    options {
+        timestamps()
+        disableConcurrentBuilds()
+        skipDefaultCheckout(true)
+    }
+
+    parameters {
+        booleanParam(name: 'RUN_SONAR', defaultValue: false, description: 'Run SonarQube analysis. Requires the Jenkins SonarQube installation to be configured.')
+        string(name: 'SONARQUBE_SERVER', defaultValue: 'SonarQube', description: 'Exact SonarQube installation name configured in Manage Jenkins > System.')
+        booleanParam(name: 'WAIT_FOR_QUALITY_GATE', defaultValue: false, description: 'Wait for the SonarQube Quality Gate after configuring its webhook.')
+        booleanParam(name: 'RUN_DOCKER_TESTS', defaultValue: false, description: 'Build Docker Compose and run Selenium against the containerized application.')
+        string(name: 'DOCKER_APP_PORT', defaultValue: '8081', description: 'Unused host port for the Docker frontend; keep 8081 unless occupied.')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                echo 'Repository checked out successfully.'
+            }
+        }
+
+        stage('Verify macOS Environment') {
+            steps {
+                sh '''
+                    set -eu
+                    echo "macOS agent user: $(whoami)"
+                    echo "Workspace: $WORKSPACE"
+                    echo "JAVA_HOME: $JAVA_HOME"
+                    java -version
+                    "$MAVEN_HOME/bin/mvn" -version
+                    "$PYTHON_EXE" --version
+                    git --version
+                    test -x "$CHROME_BIN"
+                    "$CHROME_BIN" --version
+                    docker version
+                    docker compose version
+
+                    for port in 8080 5500; do
+                        if lsof -nP -iTCP:"$port" -sTCP:LISTEN >/dev/null 2>&1; then
+                            echo "Port $port is already in use. Stop the existing application before this build."
+                            lsof -nP -iTCP:"$port" -sTCP:LISTEN || true
+                            exit 1
+                        fi
+                    done
+                '''
+                echo 'macOS environment verification completed.'
+            }
+        }
+
+        stage('Backend Build and Tests') {
+            steps {
+                echo 'Building backend and running JUnit tests...'
+                dir('backend') {
+                    sh '"$MAVEN_HOME/bin/mvn" -B clean verify'
+                }
+            }
+        }
+
+        stage('SonarQube Analysis') {
+            when {
+                expression { params.RUN_SONAR }
+            }
+            steps {
+                echo "Running SonarQube analysis using Jenkins installation: ${params.SONARQUBE_SERVER}"
+                withSonarQubeEnv("${params.SONARQUBE_SERVER}") {
+                    dir('backend') {
+                        sh '"$MAVEN_HOME/bin/mvn" -B org.sonarsource.scanner.maven:sonar-maven-plugin:5.8.0.7211:sonar -Dsonar.projectKey=expense-tracker -Dsonar.projectName=ExpenseTracker'
+                    }
+                }
+            }
+        }
+
+        stage('SonarQube Quality Gate') {
+            when {
+                expression { params.RUN_SONAR && params.WAIT_FOR_QUALITY_GATE }
+            }
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Waiting for the SonarQube Quality Gate webhook...'
+                waitForQualityGate abortPipeline: true
+            }
+        }
+
+        stage('Start Backend and Frontend') {
+            options {
+                timeout(time: 9, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Starting Spring Boot backend and frontend using detached macOS processes...'
+                sh '''
+                    set -eu
+                    "$PYTHON_EXE" - <<'PY'
+import os
+import subprocess
+import time
+import urllib.request
+from pathlib import Path
+
+workspace = Path(os.environ["WORKSPACE"])
+python_exe = Path(os.environ["PYTHON_EXE"])
+java_exe = Path(os.environ["JAVA_HOME"]) / "bin" / "java"
+backend_jar = workspace / "backend" / "target" / "expense-tracker-0.0.1-SNAPSHOT.jar"
+frontend_dir = workspace / "frontend"
+
+for path, description in ((backend_jar, "Backend JAR"), (python_exe, "Python executable"), (java_exe, "Java executable")):
+    if not path.is_file():
+        raise FileNotFoundError(f"{description} not found: {path}")
+if not frontend_dir.is_dir():
+    raise NotADirectoryError(f"Frontend directory not found: {frontend_dir}")
+
+
+def launch(name, command, stdout_name, stderr_name, pid_name, cwd):
+    stdout_path = workspace / stdout_name
+    stderr_path = workspace / stderr_name
+    with stdout_path.open("ab") as stdout_handle, stderr_path.open("ab") as stderr_handle:
+        process = subprocess.Popen(
+            command,
+            cwd=str(cwd),
+            stdin=subprocess.DEVNULL,
+            stdout=stdout_handle,
+            stderr=stderr_handle,
+            start_new_session=True,
+            close_fds=True,
+        )
+    (workspace / pid_name).write_text(str(process.pid), encoding="ascii")
+    print(f"{name} started with PID {process.pid}", flush=True)
+    return process, stdout_path, stderr_path
+
+
+def tail(path, lines=40):
+    try:
+        return "\\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-lines:]) or "(empty log)"
+    except OSError as error:
+        return f"(could not read log: {error})"
+
+
+def wait_http(name, url, timeout_seconds, process, stdout_path, stderr_path):
+    deadline = time.monotonic() + timeout_seconds
+    last_error = "No response yet"
+    while time.monotonic() < deadline:
+        exit_code = process.poll()
+        if exit_code is not None:
+            raise RuntimeError(
+                f"{name} exited before readiness (exit {exit_code}).\\n"
+                f"STDOUT:\\n{tail(stdout_path)}\\nSTDERR:\\n{tail(stderr_path)}"
+            )
+        try:
+            with urllib.request.urlopen(url, timeout=3) as response:
+                if response.status == 200:
+                    print(f"{name} is ready at {url}", flush=True)
+                    return
+                last_error = f"HTTP {response.status}"
+        except Exception as error:
+            last_error = repr(error)
+        time.sleep(2)
+    raise TimeoutError(
+        f"{name} did not become ready in {timeout_seconds}s; last error: {last_error}.\\n"
+        f"STDOUT:\\n{tail(stdout_path)}\\nSTDERR:\\n{tail(stderr_path)}"
+    )
+
+
+backend, backend_out, backend_err = launch(
+    "Backend",
+    [str(java_exe), "-jar", str(backend_jar)],
+    "backend-jenkins.out.log",
+    "backend-jenkins.err.log",
+    ".backend.pid",
+    workspace,
+)
+frontend, frontend_out, frontend_err = launch(
+    "Frontend",
+    [str(python_exe), "-m", "http.server", "5500", "--bind", "127.0.0.1", "--directory", str(frontend_dir)],
+    "frontend-jenkins.out.log",
+    "frontend-jenkins.err.log",
+    ".frontend.pid",
+    workspace,
+)
+
+wait_http("Backend", "http://127.0.0.1:8080/api/expenses", 300, backend, backend_out, backend_err)
+wait_http("Frontend", "http://127.0.0.1:5500/", 45, frontend, frontend_out, frontend_err)
+print("Backend and frontend are ready for Selenium tests.", flush=True)
+PY
+                '''
+            }
+        }
+
+        stage('Selenium and TestNG Tests') {
+            options {
+                timeout(time: 10, unit: 'MINUTES')
+            }
+            steps {
+                echo 'Running Selenium browser automation against the local macOS services...'
+                dir('selenium-testing') {
+                    withEnv(['CHROMEDRIVER_PATH=']) {
+                        sh '"$MAVEN_HOME/bin/mvn" -B clean test'
+                    }
+                }
+            }
+        }
+
+        stage('Docker Compose Integration') {
+            when {
+                expression { params.RUN_DOCKER_TESTS }
+            }
+            options {
+                timeout(time: 25, unit: 'MINUTES')
+            }
+            steps {
+                script {
+                    withEnv(["APP_PORT=${params.DOCKER_APP_PORT}"]) {
+                        try {
+                            sh '''
+                                set -eu
+                                case "$APP_PORT" in
+                                    ''|*[!0-9]*) echo "DOCKER_APP_PORT must be numeric."; exit 2 ;;
+                                esac
+                                if [ "$APP_PORT" -lt 1024 ] || [ "$APP_PORT" -gt 65535 ]; then
+                                    echo "DOCKER_APP_PORT must be between 1024 and 65535."
+                                    exit 2
+                                fi
+                                if lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+                                    echo "Docker host port $APP_PORT is already in use."
+                                    lsof -nP -iTCP:"$APP_PORT" -sTCP:LISTEN || true
+                                    exit 1
+                                fi
+                                docker version
+                                docker compose version
+                                docker compose config
+                                docker compose up -d --build
+                            '''
+
+                            sh '''
+                                set -eu
+                                "$PYTHON_EXE" - <<'PY'
+import time
+import urllib.request
+
+base = f"http://127.0.0.1:{__import__('os').environ['APP_PORT']}"
+checks = [("Docker frontend", base + "/"), ("Docker proxied API", base + "/api/expenses")]
+for name, url in checks:
+    deadline = time.monotonic() + 180
+    last_error = "No response yet"
+    while time.monotonic() < deadline:
+        try:
+            with urllib.request.urlopen(url, timeout=5) as response:
+                if response.status == 200:
+                    print(f"{name} ready: {url}")
+                    break
+                last_error = f"HTTP {response.status}"
+        except Exception as error:
+            last_error = repr(error)
+        time.sleep(3)
+    else:
+        raise TimeoutError(f"{name} did not become ready: {last_error}")
+PY
+                            '''
+
+                            dir('selenium-testing') {
+                                withEnv(['CHROMEDRIVER_PATH=']) {
+                                    sh '"$MAVEN_HOME/bin/mvn" -B clean test -Dapp.base.url="http://127.0.0.1:${APP_PORT}"'
+                                }
+                            }
+                        } finally {
+                            echo 'Stopping Docker Compose containers...'
+                            sh(returnStatus: true, script: 'docker compose down --remove-orphans')
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                if (params.RUN_DOCKER_TESTS) {
+                    sh(returnStatus: true, script: 'docker compose down --remove-orphans')
+                }
+            }
+
+            echo 'Cleaning up detached application processes and publishing test reports...'
+            sh(
+                returnStatus: true,
+                script: '''
+                    "$PYTHON_EXE" - <<'PY'
+import os
+import signal
+import time
+from pathlib import Path
+
+workspace = Path(os.environ.get("WORKSPACE", "."))
+for filename in (".backend.pid", ".frontend.pid"):
+    pid_file = workspace / filename
+    if not pid_file.is_file():
+        continue
+    try:
+        raw = pid_file.read_text(encoding="ascii").strip()
+        if not raw.isdigit():
+            print(f"Ignoring invalid PID in {filename}")
+        else:
+            pid = int(raw)
+            try:
+                os.killpg(pid, signal.SIGTERM)
+                time.sleep(2)
+                try:
+                    os.killpg(pid, 0)
+                except ProcessLookupError:
+                    print(f"Process group {pid} stopped.")
+                else:
+                    os.killpg(pid, signal.SIGKILL)
+                    print(f"Force-stopped process group {pid}.")
+            except ProcessLookupError:
+                print(f"Process group {pid} was already stopped.")
+    except Exception as error:
+        print(f"Cleanup warning for {filename}: {error}")
+    finally:
+        pid_file.unlink(missing_ok=True)
+PY
+                '''
+            )
+
+            junit(
+                allowEmptyResults: true,
+                testResults: '**/target/surefire-reports/TEST-*.xml'
+            )
+
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'backend/target/site/jacoco',
+                reportFiles: 'index.html',
+                reportName: 'Backend JaCoCo Coverage'
+            ])
+
+            publishHTML(target: [
+                allowMissing: true,
+                alwaysLinkToLastBuild: true,
+                keepAll: true,
+                reportDir: 'selenium-testing/target/surefire-reports',
+                reportFiles: 'index.html',
+                reportName: 'Selenium TestNG Report'
+            ])
+
+            archiveArtifacts(
+                artifacts: '*-jenkins*.log',
+                allowEmptyArchive: true
+            )
+        }
+    }
+}
