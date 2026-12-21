@@ -114,7 +114,7 @@ When the Jenkins SonarQube installation and webhook are ready, run the job with:
 - `SONARQUBE_SERVER = SonarQube` (or the exact installation name)
 - `WAIT_FOR_QUALITY_GATE = true`
 
-The scanner runs against the backend Maven project. The scanner version is pinned to 5.8.0.7211.
+The scanner runs against the backend Maven project. The scanner version is pinned to 5.8.0.7211. JaCoCo 0.8.14 generates `backend/target/site/jacoco/jacoco.xml` during `mvn verify`; this is the coverage file consumed by SonarQube. Jenkins also publishes the JaCoCo HTML report.
 
 #### Start a local SonarQube server with Docker
 
