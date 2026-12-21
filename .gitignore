@@ -20,3 +20,5 @@ Thumbs.db
 
 # Jenkins process ID files
 *.pid
+# Local environment secrets
+.env
